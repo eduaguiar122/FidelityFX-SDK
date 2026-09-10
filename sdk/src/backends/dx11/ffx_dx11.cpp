@@ -832,7 +832,6 @@ FfxErrorCode DestroyBackendContextDX11(FfxInterface* backendInterface, FfxUInt32
         for (size_t i = 0; i < FFX_MAX_NUM_CONST_BUFFERS; ++i) {
 
             if (backendContext->constantBufferResource[i] != NULL) {
-                backendContext->deviceContext->Unmap(backendContext->constantBufferResource[i], 0);
                 backendContext->constantBufferResource[i]->Release();
                 backendContext->constantBufferResource[i] = NULL;
                 backendContext->constantBufferMem[i] = nullptr;
@@ -1775,9 +1774,6 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_DX11* backendContext, Ff
 
             uint32_t size = FFX_ALIGN_UP(job->computeJobDescriptor.cbs[currentRootConstantIndex].num32BitEntries * sizeof(uint32_t), 256);
 
-            // Direct3D 11.0
-            if (backendContext->deviceContext1 == NULL) {
-
                 if (backendContext->constantBufferSize[currentRootConstantIndex] < size) {
 
                     if (backendContext->constantBufferResource[currentRootConstantIndex] != NULL) {
@@ -1800,30 +1796,12 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_DX11* backendContext, Ff
                     D3D11_MAPPED_SUBRESOURCE mappedSubresource = {};
                     TIF(backendContext->deviceContext->Map(backendContext->constantBufferResource[currentRootConstantIndex], 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedSubresource));
 
-                    if (mappedSubresource.pData) {
-                        memcpy(mappedSubresource.pData, job->computeJobDescriptor.cbs[currentRootConstantIndex].data, job->computeJobDescriptor.cbs[currentRootConstantIndex].num32BitEntries * sizeof(uint32_t));
+                memcpy(mappedSubresource.pData, job->computeJobDescriptor.cbs[currentRootConstantIndex].data,
+                       job->computeJobDescriptor.cbs[currentRootConstantIndex].num32BitEntries * sizeof(uint32_t));
                         backendContext->deviceContext->Unmap(backendContext->constantBufferResource[currentRootConstantIndex], 0);
-                    }
 
                     dx11DeviceContext->CSSetConstantBuffers(currentRootConstantIndex, 1, &backendContext->constantBufferResource[currentRootConstantIndex]);
                 }
-
-                continue;
-            }
-
-            if (backendContext->constantBufferOffset[0] + size >= backendContext->constantBufferSize[0])
-                backendContext->constantBufferOffset[0] = 0;
-
-            void* pBuffer = (void*)((uint8_t*)(backendContext->constantBufferMem[0]) + backendContext->constantBufferOffset[0]);
-            memcpy(pBuffer, job->computeJobDescriptor.cbs[currentRootConstantIndex].data, job->computeJobDescriptor.cbs[currentRootConstantIndex].num32BitEntries * sizeof(uint32_t));
-
-            uint32_t first = backendContext->constantBufferOffset[0] / sizeof(FfxFloat32x4);
-            uint32_t num = size / sizeof(FfxFloat32x4);
-
-            backendContext->deviceContext1->CSSetConstantBuffers1(currentRootConstantIndex, 1, &backendContext->constantBufferResource[0], &first, &num);
-
-            // update the offset
-            backendContext->constantBufferOffset[0] += size;
         }
     }
 
