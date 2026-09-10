@@ -29,6 +29,7 @@
 #include <../src/backends/shared/ffx_shader_blobs.h>
 #include <codecvt>  // convert string to wstring
 #include <mutex>
+#include <new>
 
 extern "C" void CalculateDXBCChecksum(const DWORD* pData, DWORD dwSize, DWORD dwHash[4]);
 
@@ -49,6 +50,13 @@ FfxErrorCode ScheduleGpuJobDX11(FfxInterface* backendInterface, const FfxGpuJobD
 FfxErrorCode ExecuteGpuJobsDX11(FfxInterface* backendInterface, FfxCommandList commandList);
 
 #define FFX_MAX_RESOURCE_IDENTIFIER_COUNT   (128)
+
+typedef struct PipelineState_DX11 {
+    ID3D11ComputeShader* computeShader = nullptr;
+    ID3D11SamplerState*  samplerStates[FFX_MAX_SAMPLERS] = {};
+    uint32_t             samplerCount = 0;
+} PipelineState_DX11;
+
 
 typedef struct BackendContext_DX11 {
 
@@ -703,31 +711,6 @@ FfxErrorCode CreateBackendContextDX11(FfxInterface* backendInterface, FfxUInt32*
         // Map the effect contexts
         backendContext->pEffectContexts = reinterpret_cast<BackendContext_DX11::EffectContext*>(pMem);
         memset(backendContext->pEffectContexts, 0, contextArraySize);
-    }
-
-    // Direct3D 11.1
-    if (!backendContext->refCount && backendContext->deviceContext1 != NULL) {
-
-        std::lock_guard<std::mutex> cbLock{ backendContext->constantBufferMutex };
-
-        // create dynamic ring buffer for constant uploads
-        backendContext->constantBufferSize[0] = FFX_ALIGN_UP(FFX_MAX_CONST_SIZE, 256) *
-            backendContext->maxEffectContexts * FFX_MAX_PASS_COUNT * FFX_MAX_QUEUED_FRAMES; // Size aligned to 256
-
-        D3D11_BUFFER_DESC constDesc = {};
-        constDesc.ByteWidth = backendContext->constantBufferSize[0];
-        constDesc.Usage = D3D11_USAGE_DYNAMIC;
-        constDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-        constDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        TIF(dx11Device->CreateBuffer(&constDesc, nullptr, &backendContext->constantBufferResource[0]));
-        SetNameDX11(backendContext->constantBufferResource[0], L"FFX_DX11_DynamicRingBuffer");
-
-        // map it
-        D3D11_MAPPED_SUBRESOURCE mappedSubresource = {};
-        TIF(backendContext->deviceContext->Map(backendContext->constantBufferResource[0], 0,
-            D3D11_MAP_WRITE_NO_OVERWRITE, 0, &mappedSubresource));
-        backendContext->constantBufferMem[0] = mappedSubresource.pData;
-        backendContext->constantBufferOffset[0] = 0;
     }
 
     // Increment the ref count
@@ -1465,6 +1448,22 @@ D3D11_TEXTURE_ADDRESS_MODE FfxGetAddressModeDX11(const FfxAddressMode& addressMo
     }
 }
 
+static D3D11_FILTER FfxGetFilterTypeDX11(const FfxFilterType& filterType)
+{
+    switch (filterType)
+    {
+    case FFX_FILTER_TYPE_MINMAGMIP_POINT:
+        return D3D11_FILTER_MIN_MAG_MIP_POINT;
+    case FFX_FILTER_TYPE_MINMAGMIP_LINEAR:
+        return D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+    case FFX_FILTER_TYPE_MINMAGLINEARMIP_POINT:
+        return D3D11_FILTER_MIN_MAG_LINEAR_MIP_POINT;
+    default:
+        FFX_ASSERT_MESSAGE(false, "Unsupported sampler filter requested. Please implement");
+        return D3D11_FILTER_MIN_MAG_MIP_POINT;
+    }
+}
+
 FfxErrorCode CreatePipelineDX11(
     FfxInterface* backendInterface,
     FfxEffect effect,
@@ -1564,16 +1563,63 @@ FfxErrorCode CreatePipelineDX11(
             }
         }
 
-        // create the PSO
-        if (FAILED(dx11Device->CreateComputeShader(data, shaderBlob.size, nullptr, (ID3D11ComputeShader**)&outPipeline->pipeline)))
+        PipelineState_DX11* dx11Pipeline = new (std::nothrow) PipelineState_DX11();
+        if (dx11Pipeline == nullptr)
         {
+            delete[] data;
+            return FFX_ERROR_INSUFFICIENT_MEMORY;
+        }
+
+        // create the compute shader
+        if (FAILED(dx11Device->CreateComputeShader(data, shaderBlob.size, nullptr, &dx11Pipeline->computeShader)))
+        {
+            delete dx11Pipeline;
             delete[] data;
             return FFX_ERROR_BACKEND_API_ERROR;
         }
         delete[] data;
 
-        // Set the pipeline name
-        SetNameDX11(reinterpret_cast<ID3D11ComputeShader*>(outPipeline->pipeline), pipelineDescription->name);
+        // DX12 gets these as static samplers from the root signature. DX11 must
+        // create and bind the sampler states explicitly.
+        if (pipelineDescription->samplerCount > FFX_MAX_SAMPLERS ||
+            (pipelineDescription->samplerCount > 0 && pipelineDescription->samplers == nullptr))
+        {
+            dx11Pipeline->computeShader->Release();
+            delete dx11Pipeline;
+            return FFX_ERROR_BACKEND_API_ERROR;
+        }
+
+        dx11Pipeline->samplerCount = static_cast<uint32_t>(pipelineDescription->samplerCount);
+        for (uint32_t samplerIndex = 0; samplerIndex < dx11Pipeline->samplerCount; ++samplerIndex)
+        {
+            const FfxSamplerDescription& ffxSampler = pipelineDescription->samplers[samplerIndex];
+
+            D3D11_SAMPLER_DESC samplerDesc = {};
+            samplerDesc.Filter = FfxGetFilterTypeDX11(ffxSampler.filter);
+            samplerDesc.AddressU = FfxGetAddressModeDX11(ffxSampler.addressModeU);
+            samplerDesc.AddressV = FfxGetAddressModeDX11(ffxSampler.addressModeV);
+            samplerDesc.AddressW = FfxGetAddressModeDX11(ffxSampler.addressModeW);
+            samplerDesc.MipLODBias = 0.0f;
+            samplerDesc.MaxAnisotropy = 1;
+            samplerDesc.ComparisonFunc = D3D11_COMPARISON_NEVER;
+            samplerDesc.MinLOD = 0.0f;
+            samplerDesc.MaxLOD = D3D11_FLOAT32_MAX;
+
+            if (FAILED(dx11Device->CreateSamplerState(&samplerDesc, &dx11Pipeline->samplerStates[samplerIndex])))
+            {
+                for (uint32_t releaseIndex = 0; releaseIndex < samplerIndex; ++releaseIndex)
+                    dx11Pipeline->samplerStates[releaseIndex]->Release();
+
+                dx11Pipeline->computeShader->Release();
+                delete dx11Pipeline;
+                return FFX_ERROR_BACKEND_API_ERROR;
+            }
+        }
+
+        outPipeline->pipeline = reinterpret_cast<FfxPipeline>(dx11Pipeline);
+
+        // Set the pipeline name.
+        SetNameDX11(dx11Pipeline->computeShader, pipelineDescription->name);
     }
     return FFX_OK;
 }
@@ -1589,9 +1635,17 @@ FfxErrorCode DestroyPipelineDX11(
     }
 
     // destroy pipeline
-    ID3D11ComputeShader* dx11Pipeline = reinterpret_cast<ID3D11ComputeShader*>(pipeline->pipeline);
+    PipelineState_DX11* dx11Pipeline = reinterpret_cast<PipelineState_DX11*>(pipeline->pipeline);
     if (dx11Pipeline) {
-        dx11Pipeline->Release();
+        for (uint32_t samplerIndex = 0; samplerIndex < dx11Pipeline->samplerCount; ++samplerIndex) {
+            if (dx11Pipeline->samplerStates[samplerIndex])
+                dx11Pipeline->samplerStates[samplerIndex]->Release();
+        }
+
+        if (dx11Pipeline->computeShader)
+            dx11Pipeline->computeShader->Release();
+
+        delete dx11Pipeline;
     }
     pipeline->pipeline = nullptr;
 
@@ -1764,8 +1818,13 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_DX11* backendContext, Ff
     }
 
     // bind pipeline
-    ID3D11ComputeShader* dx11ComputeShader = reinterpret_cast<ID3D11ComputeShader*>(job->computeJobDescriptor.pipeline.pipeline);
-    dx11DeviceContext->CSSetShader(dx11ComputeShader, nullptr, 0);
+    PipelineState_DX11* dx11Pipeline = reinterpret_cast<PipelineState_DX11*>(job->computeJobDescriptor.pipeline.pipeline);
+    FFX_ASSERT(dx11Pipeline != nullptr);
+    dx11DeviceContext->CSSetShader(dx11Pipeline->computeShader, nullptr, 0);
+
+    if (dx11Pipeline->samplerCount > 0) {
+        dx11DeviceContext->CSSetSamplers(0, dx11Pipeline->samplerCount, dx11Pipeline->samplerStates);
+    }
 
     // copy data to constant buffer and bind
     {
@@ -1774,34 +1833,34 @@ static FfxErrorCode executeGpuJobCompute(BackendContext_DX11* backendContext, Ff
 
             uint32_t size = FFX_ALIGN_UP(job->computeJobDescriptor.cbs[currentRootConstantIndex].num32BitEntries * sizeof(uint32_t), 256);
 
-                if (backendContext->constantBufferSize[currentRootConstantIndex] < size) {
-
-                    if (backendContext->constantBufferResource[currentRootConstantIndex] != NULL) {
-                        backendContext->constantBufferResource[currentRootConstantIndex]->Release();
-                        backendContext->constantBufferResource[currentRootConstantIndex] = NULL;
-                    }
-                    backendContext->constantBufferSize[currentRootConstantIndex] = size;
-
-                    D3D11_BUFFER_DESC constDesc = {};
-                    constDesc.ByteWidth = size;
-                    constDesc.Usage = D3D11_USAGE_DYNAMIC;
-                    constDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
-                    constDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-                    TIF(dx11Device->CreateBuffer(&constDesc, nullptr, &backendContext->constantBufferResource[currentRootConstantIndex]));
-                    SetNameDX11(backendContext->constantBufferResource[currentRootConstantIndex], L"FFX_DX11_ConstantBuffer");
-                }
+            if (backendContext->constantBufferSize[currentRootConstantIndex] < size) {
 
                 if (backendContext->constantBufferResource[currentRootConstantIndex] != NULL) {
+                    backendContext->constantBufferResource[currentRootConstantIndex]->Release();
+                    backendContext->constantBufferResource[currentRootConstantIndex] = NULL;
+                }
+                backendContext->constantBufferSize[currentRootConstantIndex] = size;
 
-                    D3D11_MAPPED_SUBRESOURCE mappedSubresource = {};
-                    TIF(backendContext->deviceContext->Map(backendContext->constantBufferResource[currentRootConstantIndex], 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedSubresource));
+                D3D11_BUFFER_DESC constDesc = {};
+                constDesc.ByteWidth = size;
+                constDesc.Usage = D3D11_USAGE_DYNAMIC;
+                constDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+                constDesc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+                TIF(dx11Device->CreateBuffer(&constDesc, nullptr, &backendContext->constantBufferResource[currentRootConstantIndex]));
+                SetNameDX11(backendContext->constantBufferResource[currentRootConstantIndex], L"FFX_DX11_ConstantBuffer");
+            }
+
+            if (backendContext->constantBufferResource[currentRootConstantIndex] != NULL) {
+
+                D3D11_MAPPED_SUBRESOURCE mappedSubresource = {};
+                TIF(backendContext->deviceContext->Map(backendContext->constantBufferResource[currentRootConstantIndex], 0, D3D11_MAP_WRITE_DISCARD, 0, &mappedSubresource));
 
                 memcpy(mappedSubresource.pData, job->computeJobDescriptor.cbs[currentRootConstantIndex].data,
                        job->computeJobDescriptor.cbs[currentRootConstantIndex].num32BitEntries * sizeof(uint32_t));
-                        backendContext->deviceContext->Unmap(backendContext->constantBufferResource[currentRootConstantIndex], 0);
+                backendContext->deviceContext->Unmap(backendContext->constantBufferResource[currentRootConstantIndex], 0);
 
-                    dx11DeviceContext->CSSetConstantBuffers(currentRootConstantIndex, 1, &backendContext->constantBufferResource[currentRootConstantIndex]);
-                }
+                dx11DeviceContext->CSSetConstantBuffers(currentRootConstantIndex, 1, &backendContext->constantBufferResource[currentRootConstantIndex]);
+            }
         }
     }
 
@@ -1862,6 +1921,11 @@ FfxErrorCode ExecuteGpuJobsDX11(
 
     FfxErrorCode errorCode = FFX_OK;
 
+    // FFX binds its own compute samplers. Preserve the game's sampler state and
+    // restore it after the complete FidelityFX job batch.
+    ID3D11SamplerState* restoreSamplers[FFX_MAX_SAMPLERS] = {};
+    backendContext->deviceContext->CSGetSamplers(0, FFX_MAX_SAMPLERS, restoreSamplers);
+
     // execute all GpuJobs
     for (uint32_t currentGpuJobIndex = 0; currentGpuJobIndex < backendContext->gpuJobCount; ++currentGpuJobIndex) {
 
@@ -1886,6 +1950,12 @@ FfxErrorCode ExecuteGpuJobsDX11(
             default:
                 break;
         }
+    }
+
+    backendContext->deviceContext->CSSetSamplers(0, FFX_MAX_SAMPLERS, restoreSamplers);
+    for (uint32_t samplerIndex = 0; samplerIndex < FFX_MAX_SAMPLERS; ++samplerIndex) {
+        if (restoreSamplers[samplerIndex])
+            restoreSamplers[samplerIndex]->Release();
     }
 
     // check the execute function returned cleanly.
