@@ -304,6 +304,9 @@ void SpdDownsampleMips_0_1_LDS(FfxUInt32 x, FfxUInt32 y, FfxUInt32x2 workGroupID
     if (mip <= 1)
         return;
 
+    // Unrolled so v[i] stays in registers: as an indexable temp it lands in scratch memory, and on AMD's
+    // Vulkan driver (D3D11 through DXVK) such a pipeline never completes.
+    FFX_UNROLL
     for (FfxUInt32 i = 0; i < 4; i++)
     {
         SpdStoreIntermediate(x, y, v[i]);
